@@ -345,6 +345,83 @@ return vs.length;
     return Eval-Js $ws $expr $cid
 }
 
+# ---------- v1.5 直播回放「播完自动重播」计时守卫（超星 zhibo.chaoxing.com）----------
+# 逆向结论（已实测）：
+#   1) /apis/live/put/watchMoment 只是"断点续看打点"，不参与观看进度计算；
+#   2) 真正计时的是 /saveTimePc，页面 playHandler() 每秒 watchTime+=1，每 30 秒上报一次，
+#      完全按真实流逝时间累加，与 playbackRate 无关；
+#   3) pause/ended 会 clearInterval(setT)，视频一播完就彻底不计时；
+#   4) 课程模板 isCanFast=false 时倍速菜单只有 1x，2x 只能脚本强改，平台不会认。
+# 因此：视频 2x 播完后若平台进度未达标，自动从头重播，让平台自己的计时器继续跑。
+# 重播闸门 __cvapCreditEnabled 由 Get-LiveCreditProgress 读到的真实进度控制，达标即停。
+function Inject-CreditKeeper($ws, $cid) {
+    $expr = @"
+(() => {
+  if (typeof myVid === 'undefined' || typeof player === 'undefined') return 'not-live-page';
+  if (window.__cvapCreditKeeper) return 'already';
+  if (typeof window.__cvapCreditEnabled === 'undefined') window.__cvapCreditEnabled = true;
+  const restart = () => {
+    try {
+      window.ct = 0;                       // 平台 IE 兼容检测变量，复位避免误判为暂停
+      if (typeof player.currentTime === 'function') player.currentTime(0);
+      else myVid.currentTime = 0;
+      player.play();
+      window.__cvapReplayCount = (window.__cvapReplayCount || 0) + 1;
+      return true;
+    } catch(e) { return false; }
+  };
+  window.__cvapCreditKeeper = setInterval(() => {
+    try {
+      if (!window.__cvapCreditEnabled) return;
+      if (!myVid || !myVid.ended) return;
+      restart();
+    } catch(e) {}
+  }, 2000);
+  if (myVid.ended) restart();
+  return 'injected liveId=' + (typeof liveId !== 'undefined' ? liveId : '?');
+})()
+"@
+    return Eval-Js $ws $expr $cid
+}
+
+# 读取超星直播回放的平台真实观看进度（percentValue），用于判断重播是否该停。
+# 在独立临时标签打开 liveinfo 接口（绕过跨域），读完即关。
+function Get-LiveCreditProgress([string]$replayUrl) {
+    try {
+        $mId = [regex]::Match($replayUrl, 'knowledgeId=(\d+)')
+        $mLive = [regex]::Match($replayUrl, 'jobId=live-(\d+)')
+        $mUser = [regex]::Match($replayUrl, 'userId=(\d+)')
+        $mCls = [regex]::Match($replayUrl, 'classId=(\d+)')
+        $mCourse = [regex]::Match($replayUrl, 'courseId=(\d+)')
+        if (-not ($mId.Success -and $mLive.Success -and $mUser.Success)) { return $null }
+        $liveId = $mLive.Groups[1].Value
+        $u = ("https://mooc1.chaoxing.com/ananas/live/liveinfo?liveid={0}&userid={1}&clazzid={2}&knowledgeid={3}&courseid={4}&jobid=live-{0}&ut=s" -f `
+              $liveId, $mUser.Groups[1].Value, $mCls.Groups[1].Value, $mId.Groups[1].Value, $mCourse.Groups[1].Value)
+        $ver = Get-Json '/json/version'
+        $bws = Cdp-Connect $ver.webSocketDebuggerUrl
+        $newTabRaw = Invoke-Cdp $bws 'Target.createTarget' @{ url = $u }
+        $bws.Dispose()
+        $newTargetId = if ($newTabRaw -and $newTabRaw.result) { $newTabRaw.result.targetId } else { $null }
+        if (-not $newTargetId) { return $null }
+        Start-Sleep -Seconds 2
+        $tabs = Get-Json '/json/list'
+        $tab = $tabs | Where-Object { $_.id -eq $newTargetId } | Select-Object -First 1
+        $pct = $null
+        if ($tab) {
+            $ws = Cdp-Connect $tab.webSocketDebuggerUrl
+            Invoke-Cdp $ws 'Runtime.enable' @{} | Out-Null
+            $txt = Eval-Js $ws 'document.body.innerText'
+            $ws.Dispose()
+            if ($txt) {
+                $pm = [regex]::Match([string]$txt, '"percentValue"\s*:\s*([\d.]+)')
+                if ($pm.Success) { $pct = [double]$pm.Groups[1].Value }
+            }
+        }
+        try { Invoke-WebRequest -Uri ("http://127.0.0.1:{0}/json/close/{1}" -f $Port, $newTargetId) -UseBasicParsing -TimeoutSec 3 | Out-Null } catch {}
+        return $pct
+    } catch { return $null }
+}
+
 # ---------- 边播边同步：让服务端观看记录跟随真实播放位置 ----------
 # 注入页面内定时器，每 5 秒把服务端观看进度(last_point)追平到视频当前播放位置。
 # 只补不回退、完成即停。视频播到哪服务端记到哪，播完自然判定完成。
@@ -486,6 +563,9 @@ function Start-Playback([string]$videoUrl) {
     # 注入完成度实时同步（播放过程中把服务端观看记录追平到画面进度）
     Inject-LiveSync $ws $cid | Out-Null
     Log "已启用完成度实时同步（边播边记，播完自动判定完成）"
+    # v1.5：直播回放播完后自动重播，让平台真实计时（非直播页自动跳过）
+    $syncR = Inject-CreditKeeper $ws $cid
+    if ($syncR -and $syncR -like 'injected*') { Log "已启用直播回放计时守卫（播完自动重播，进度达标自动停）" }
 
     # v1.4 智能切换：平台要求"页面可见才计时"时保持窗口可见，避免白刷；
     # 其他平台仍按原逻辑最小化到后台挂播。
@@ -602,7 +682,7 @@ function Run-WatchLoop {
     if (-not (Wait-Cdp)) { return }
     $m = if ($script:MUTE) { 'true' } else { 'false' }
     $sp = $script:Speed
-    $keepExpr = $script:FIND_JS + "if(!vs.length)return{no:true};const v=vs[0];if(v.paused||v.currentTime<=0){v.muted=$m;v.play().catch(()=>{});}return{t:Math.round(v.currentTime),d:Math.round(v.duration||0),p:v.paused,r:v.readyState,rate:v.playbackRate,u:location.href,vis:document.visibilityState};})()"
+    $keepExpr = $script:FIND_JS + "if(!vs.length)return{no:true};const v=vs[0];if(v.ended||(v.duration>0&&v.currentTime>=v.duration-0.5)){if(typeof window.ct!=='undefined')window.ct=0;try{v.currentTime=0}catch(e){};v.muted=$m;v.play().catch(()=>{});}else if(v.paused||v.currentTime<=0){v.muted=$m;v.play().catch(()=>{});}return{t:Math.round(v.currentTime),d:Math.round(v.duration||0),p:v.paused,r:v.readyState,rate:v.playbackRate,u:location.href,vis:document.visibilityState,end:v.ended};})()"
 
     # 每个视频页的会话：tabId -> { ws, cid, needVisible, targetId }
     $sessions = @{}
@@ -610,6 +690,7 @@ function Run-WatchLoop {
     Log ("保活启动（{0}），间隔 {1}ms，倍速 {2}x，防白刷守卫 {3}" -f $mode, $Interval, $sp, $(if ($script:VisibilityGuard) { "开" } else { "关" }))
 
     $ticks = 0
+    $lastCreditCheck = Get-Date
     while ($true) {
         Start-Sleep -Milliseconds $Interval
         $ticks++
@@ -643,6 +724,9 @@ function Run-WatchLoop {
                     $sessions[$tab.id] = $sess
                     if ([math]::Abs($sp - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $sp | Out-Null }
                     Inject-LiveSync $ws $cid | Out-Null
+                    # v1.5：直播回放计时守卫（内部自动判断，非直播页直接跳过）
+                    $wsResult = Inject-CreditKeeper $ws $cid
+                    if ($wsResult -and $wsResult -like 'injected*') { Log ("[{0}] 直播回放计时守卫已启用（{1}）" -f $tab.title, $wsResult) }
                     if ($needVis) { Log ("[{0}] 检测到要求可见才计时的平台，防白刷守卫接管" -f $tab.title) }
                 }
                 $ws = $sess.ws
@@ -656,6 +740,7 @@ function Run-WatchLoop {
                         $sess.cid = $cid
                         if ([math]::Abs($sp - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $sp | Out-Null }
                         Inject-LiveSync $ws $cid | Out-Null
+                        Inject-CreditKeeper $ws $cid | Out-Null
                         $s = Eval-Js $ws $keepExpr $cid
                     }
                     if ($s -and $s.u -and $s.u -notmatch '^about:') { $script:LastUrl = $s.u }
@@ -677,6 +762,26 @@ function Run-WatchLoop {
                     # 单个视频页异常：丢弃该会话，下轮重建，不影响其他视频
                     try { $sess.ws.Dispose() } catch {}
                     $sessions.Remove($tab.id)
+                }
+            }
+
+            # 2.5) v1.5：每分钟核对平台真实观看进度，达标即关闭重播闸门，避免无意义循环
+            if (((Get-Date) - $lastCreditCheck).TotalSeconds -ge 60) {
+                $lastCreditCheck = Get-Date
+                foreach ($vt in $videoTabs) {
+                    if ($vt.tab.url -notmatch 'zhibo\.chaoxing\.com') { continue }
+                    $pct = Get-LiveCreditProgress $vt.tab.url
+                    if ($null -eq $pct) { continue }
+                    $gate = if ($pct -ge $script:ChainThreshold) { 'false' } else { 'true' }
+                    try {
+                        $cs = $sessions[$vt.tab.id]
+                        if ($cs) { Eval-Js $cs.ws ("window.__cvapCreditEnabled=" + $gate + ";'ok'") $vt.cid | Out-Null }
+                    } catch {}
+                    if ($pct -ge $script:ChainThreshold) {
+                        Log ("[{0}] 平台观看进度 {1}% 已达 {2}%：停止重播计时" -f $vt.tab.title, $pct, $script:ChainThreshold)
+                    } else {
+                        Log ("[{0}] 平台观看进度 {1}%（未达 {2}%），继续计时" -f $vt.tab.title, $pct, $script:ChainThreshold)
+                    }
                 }
             }
 
