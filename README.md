@@ -2,7 +2,7 @@
 
 纯 PowerShell 实现的网课视频后台挂播工具，**零第三方依赖**——Windows 自带 PowerShell 5.1 + 任意 Chromium 浏览器即可运行，脱离任何 AI 工具独立使用。
 
-![PowerShell](https://img.shields.io/badge/PowerShell-5.1+-blue) ![平台](https://img.shields.io/badge/平台-Windows-green) ![依赖](https://img.shields.io/badge/依赖-零-orange) ![版本](https://img.shields.io/badge/版本-v1.4-brightgreen) ![许可](https://img.shields.io/badge/许可-GPL--3.0-red)
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1+-blue) ![平台](https://img.shields.io/badge/平台-Windows-green) ![依赖](https://img.shields.io/badge/依赖-零-orange) ![版本](https://img.shields.io/badge/版本-v1.5-brightgreen) ![许可](https://img.shields.io/badge/许可-GPL--3.0-red)
 
 > 仓库地址：[Gitee](https://gitee.com/stcbro/cvap) ｜ [GitHub](https://github.com/stcbro/cvap)
 
@@ -16,6 +16,7 @@
 - [菜单说明](#菜单说明)
 - [防白刷守卫](#防白刷守卫)
 - [多视频并发与章节接力](#多视频并发与章节接力)
+- [倍速与平台计时的真实关系](#倍速与平台计时的真实关系)
 - [视频内答题助手](#视频内答题助手)
 - [工作原理](#工作原理)
 - [目录结构](#目录结构)
@@ -100,6 +101,26 @@
 powershell -ExecutionPolicy Bypass -File player.ps1 -Action chain -Port 9222 -ChainThreshold 90
 ```
 
+## 倍速与平台计时的真实关系
+
+**这是最容易误解的一点，v1.5 已按实测结论修正。**
+
+以超星直播回放（`zhibo.chaoxing.com`）为例，逆向页面源码后确认：
+
+| 请求 | 作用 | 是否影响观看进度 |
+|---|---|---|
+| `/apis/live/put/watchMoment?watchMoment=<currentTime>` | 源码注释为"续看打点请求"，只记录断点续看位置 | ❌ 不影响 |
+| `/saveTimePc` | `playHandler()` 每秒 `watchTime += 1`，每 30 秒上报一次 | ✅ **真正计时** |
+
+因此：
+
+1. 平台按**真实流逝时间**记账，与 `video.playbackRate` 无关。2x 播放会让视频在一半真实时间内播完，平台却只记一半时长——这就是"视频 100%、平台 53%"的原因。
+2. 页面 `pause` / `ended` 事件会 `clearInterval(setT)`，**视频一播完就彻底不计时**。
+3. 课程模板里 `isCanFast = false` 时，播放器倍速菜单只有 `1x`；强行设成 2x 只是改了画面速度，平台不认。别人能 2x 是因为他们课程的该开关为 `true`。
+4. 伪造心跳里的 `t` 时间戳无效——服务端用自己的时钟累计。
+
+**v1.5 的解法**：视频播完但平台进度未达阈值时，自动从头重播，让平台自己的计时器继续跑；程序每分钟读一次真实进度（`liveinfo` 接口的 `percentValue`），达标即停，不做无意义循环。这不会改写服务端数据，只是让视频继续播放。
+
 ## 视频内答题助手
 
 视频播放中弹出选择题时（答完才能继续放），程序自动处理：
@@ -170,6 +191,17 @@ v1.3 会自动重启并回到上次观看的视频页；旧版本请重新双击
 本工具通过浏览器调试协议（CDP）控制浏览器，部分安全软件会对此提示。源码全部开放可自行审阅，选择信任即可。
 
 ## 更新日志
+
+### v1.5 (2026-12-01)
+- **纠正 v1.4.1 的错误判断**：`/apis/live/put/watchMoment` 只是断点续看打点，高频上报对观看进度无效
+- 逆向确认超星回放真实计时走 `/saveTimePc`，按真实时间累加，与 `playbackRate` 无关
+- 新增：直播回放**播完自动重播**计时守卫（`Inject-CreditKeeper`），解决"视频 100%、平台只记一半"
+- 新增：每分钟读取平台真实进度（`Get-LiveCreditProgress`），达到 `-ChainThreshold` 自动停止重播
+- 修复：`ended` 时复位平台 `ct` 检测变量，避免重播后被误判为暂停而停止计时
+- 移除：误导性的"高频心跳同步"说明与实现
+
+### v1.4.1 (2026-11-30，已撤回)
+- 曾尝试高频上报 `watchMoment` 追赶 2x 进度；实测证明该接口不参与计时，v1.5 已移除
 
 ### v1.4 (2026-11-30)
 - 新增：防白刷守卫——检测"页面可见才计时"的平台并自动保持窗口可见（超星直播回放实测有效）
