@@ -10,7 +10,14 @@ param(
     [string]$ProfileDir = "",
     [int]$Interval = 10000,
     [double]$Speed = 1.0,
-    [switch]$NoMute
+    [switch]$NoMute,
+    # v1.4 新增：防白刷守卫（平台要求页面可见才计时时，自动保持窗口可见）
+    [switch]$NoVisibilityGuard,   # 加此开关则关闭守卫（默认开启）
+    # v1.4 新增：多视频并发（遍历所有带 video 的标签页一起保活，默认开启）
+    [switch]$SingleVideo,         # 加此开关则退回"只保活第一个视频"的旧行为
+    # v1.4 新增：章节自动接力（超星直播课：平台观看进度到阈值自动进下一节）
+    [int]$ChainThreshold = 90,    # 平台观看进度达到该百分比即切下一节
+    [int]$ChainPollSec = 60       # 接力检查间隔秒
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -25,6 +32,12 @@ $script:ScriptPath = $PSCommandPath
 # 浏览器允许的倍速上限（多数平台 16 封顶，超出浏览器会自动钳制）
 if ($script:Speed -le 0) { $script:Speed = 1.0 }
 $script:CdpEvents = @()
+# v1.4：防白刷守卫状态。检测到"平台要求页面可见才计时"时，禁止最小化并保持可见
+$script:VisibilityGuard = -not $NoVisibilityGuard
+$script:NeedVisible = $false          # 当前平台是否要求可见（动态检测）
+$script:MultiVideo = -not $SingleVideo
+# v1.4：黑窗口实时进度（后台保活作业把进度写到这里，菜单窗口读取显示）
+$script:ProgressFile = Join-Path $env:TEMP "KaoKePlayer\progress.json"
 # 通用 video 查找器：穿透 iframe 由 CDP 执行上下文处理，这里额外穿透 Shadow DOM
 $script:FIND_JS = "(()=>{function w(r){let a=[];try{a=a.concat([...r.querySelectorAll('video')]);}catch(e){}try{const es=r.querySelectorAll('*');for(let i=0;i<es.length;i++){if(es[i].shadowRoot)a=a.concat(w(es[i].shadowRoot));}}catch(e){}return a;}const vs=w(document);"
 
@@ -170,6 +183,65 @@ function Set-Window([string]$targetId, [string]$state) {
         }
         $ws.Dispose()
     } catch {}
+}
+
+# ---------- v1.4 防白刷守卫 ----------
+# 检测当前页面是否属于"页面不可见就不记录观看时长"的平台（如超星直播回放）。
+# 判定依据（任一命中）：URL 含 zhibo.chaoxing.com / modules/live，
+# 或页面文本出现"请勿将页面最小化""不可记录观看时长"等提示。
+function Test-NeedVisible($ws, $cid) {
+    $expr = @"
+(() => {
+  const url = location.href || '';
+  if (/zhibo\.chaoxing\.com|modules\/live/i.test(url)) return true;
+  try {
+    const t = (document.body ? document.body.innerText : '');
+    if (/请勿将页面最小化|不可记录观看时长|观看时长达到总时长/.test(t)) return true;
+  } catch(e){}
+  return false;
+})()
+"@
+    $r = Eval-Js $ws $expr $cid
+    return ([bool]$r)
+}
+
+# 把某个标签页所在窗口恢复到可见状态（不最小化）。
+# 平台要求可见时用它对抗"被切到后台/最小化导致白刷"。
+function Show-VideoWindow([string]$targetId) {
+    try {
+        $ver = Get-Json '/json/version'
+        if (-not $ver) { return $false }
+        $ws = Cdp-Connect $ver.webSocketDebuggerUrl
+        $w = Invoke-Cdp $ws 'Browser.getWindowForTarget' @{ targetId = $targetId }
+        if ($w.result.windowId) {
+            Invoke-Cdp $ws 'Browser.setWindowBounds' @{
+                windowId = $w.result.windowId
+                bounds = @{ windowState = 'normal' }
+            } | Out-Null
+        }
+        $ws.Dispose()
+        return $true
+    } catch { return $false }
+}
+
+# 获取所有带 video 的标签页（多视频并发用）。
+# 返回数组，每项 = tab 对象 + 其视频上下文 cid。
+function Get-AllVideoTabs {
+    $tabs = Get-Json '/json/list'
+    if (-not $tabs) { return @() }
+    $pages = @($tabs | Where-Object { $_.type -eq 'page' -and $_.url -match '^https?://' })
+    $result = @()
+    foreach ($t in $pages) {
+        try {
+            $ws = Cdp-Connect $t.webSocketDebuggerUrl
+            $cid = Find-VideoContext $ws
+            if ($null -ne $cid) {
+                $result += [pscustomobject]@{ tab = $t; cid = $cid }
+            }
+            $ws.Dispose()
+        } catch { }
+    }
+    return @($result)
 }
 
 # ---------- 无头模式开关（浏览器完全隐形，省资源防卡顿）----------
@@ -414,9 +486,23 @@ function Start-Playback([string]$videoUrl) {
     # 注入完成度实时同步（播放过程中把服务端观看记录追平到画面进度）
     Inject-LiveSync $ws $cid | Out-Null
     Log "已启用完成度实时同步（边播边记，播完自动判定完成）"
-    Set-Window $p.id 'minimized'
+
+    # v1.4 智能切换：平台要求"页面可见才计时"时保持窗口可见，避免白刷；
+    # 其他平台仍按原逻辑最小化到后台挂播。
+    if ($script:VisibilityGuard) {
+        $script:NeedVisible = Test-NeedVisible $ws $cid
+        if ($script:NeedVisible) {
+            Show-VideoWindow $p.id | Out-Null
+            Log "检测到该平台要求页面可见才计时：已保持窗口可见（防白刷守卫开启）"
+        } else {
+            Set-Window $p.id 'minimized'
+            Log "已最小化到后台"
+        }
+    } else {
+        Set-Window $p.id 'minimized'
+        Log "已最小化到后台（防白刷守卫已关闭）"
+    }
     $ws.Dispose()
-    Log "已最小化到后台"
 
     # 启动保活
     # 保活循环由菜单进程直接运行（菜单'1'里链式调用 Run-WatchLoop），
@@ -509,57 +595,264 @@ function Invoke-QuizTick($ws, $cid) {
     } catch {}
 }
 
-# ---------- 保活循环 ----------
+# ---------- 保活循环（v1.4：多视频并发 + 防白刷守卫）----------
+# 遍历所有带 video 的标签页（默认），每个都维持倍速/恢复播放/守卫可见性。
+# 单视频模式（$SingleVideo）退回只盯第一个的行为。
 function Run-WatchLoop {
     if (-not (Wait-Cdp)) { return }
-    $p = Get-VideoTab
-    if (-not $p) { return }
-    $ws = Cdp-Connect $p.webSocketDebuggerUrl
-    Invoke-Cdp $ws 'Runtime.enable' @{} | Out-Null
     $m = if ($script:MUTE) { 'true' } else { 'false' }
     $sp = $script:Speed
-    $cid = Find-VideoContext $ws
-    if ($null -ne $cid -and [math]::Abs($script:Speed - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $script:Speed | Out-Null }
-    if ($null -ne $cid) { Inject-LiveSync $ws $cid | Out-Null }   # 边播边同步完成度
-    $keepExpr = $script:FIND_JS + "if(!vs.length)return{no:true};const v=vs[0];if(v.paused||v.currentTime<=0){v.muted=$m;v.play().catch(()=>{});}return{t:Math.round(v.currentTime),d:Math.round(v.duration||0),p:v.paused,r:v.readyState,rate:v.playbackRate,u:location.href};})()"
-    Log ("保活启动，间隔 " + $Interval + "ms，倍速 " + $sp + "x")
+    $keepExpr = $script:FIND_JS + "if(!vs.length)return{no:true};const v=vs[0];if(v.paused||v.currentTime<=0){v.muted=$m;v.play().catch(()=>{});}return{t:Math.round(v.currentTime),d:Math.round(v.duration||0),p:v.paused,r:v.readyState,rate:v.playbackRate,u:location.href,vis:document.visibilityState};})()"
+
+    # 每个视频页的会话：tabId -> { ws, cid, needVisible, targetId }
+    $sessions = @{}
+    $mode = if ($script:MultiVideo) { "多视频并发" } else { "单视频" }
+    Log ("保活启动（{0}），间隔 {1}ms，倍速 {2}x，防白刷守卫 {3}" -f $mode, $Interval, $sp, $(if ($script:VisibilityGuard) { "开" } else { "关" }))
+
     $ticks = 0
     while ($true) {
         Start-Sleep -Milliseconds $Interval
         $ticks++
+        $progress = @()
+
         try {
-            $s = Eval-Js $ws $keepExpr $cid
-            # 找不到视频（页面刷新/换集/context失效）→ 重新定位
-            if (-not $s -or $s.no) {
-                $cid = Find-VideoContext $ws
-                if ($null -eq $cid) { throw 'context_lost' }
-                if ([math]::Abs($script:Speed - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $script:Speed | Out-Null }
-                Inject-LiveSync $ws $cid | Out-Null
-                $s = Eval-Js $ws $keepExpr $cid
+            # 1) 刷新视频页列表：多视频=全部，单视频=第一个
+            $videoTabs = if ($script:MultiVideo) { @(Get-AllVideoTabs) } else { @(Get-AllVideoTabs | Select-Object -First 1) }
+            $liveIds = @($videoTabs | ForEach-Object { $_.tab.id })
+
+            # 清理已消失的会话
+            foreach ($key in @($sessions.Keys)) {
+                if ($liveIds -notcontains $key) {
+                    try { $sessions[$key].ws.Dispose() } catch {}
+                    $sessions.Remove($key)
+                }
             }
-            # 记住真实视频页地址（浏览器意外重启后回到这里，而不是空白页）
-            if ($s -and $s.u -and $s.u -notmatch '^about:') { $script:LastUrl = $s.u }
-            Invoke-QuizTick $ws $cid   # 视频内答题助手（检测到才动作）
-            if ($s -and $ticks % 6 -eq 0) { Log ("进度：{0}/{1}秒 暂停={2}" -f $s.t, $s.d, $s.p) }
-        } catch {
-            # 连接断开则重连整个页面；浏览器进程没了则自动重启
-            try {
-                $ws.Dispose()
-                $script:CdpEvents = @()
-                if (-not (Wait-Cdp 1)) {
-                    Log "浏览器已关闭，自动重启并回到视频页..."
-                    Start-Browser $script:LastUrl | Out-Null
-                    Start-Sleep -Seconds 6
-                }
-                $p = Get-VideoTab
-                if ($p) {
-                    $ws = Cdp-Connect $p.webSocketDebuggerUrl
+
+            # 2) 逐视频保活
+            foreach ($vt in $videoTabs) {
+                $tab = $vt.tab
+                $sess = $null
+                if ($sessions.ContainsKey($tab.id)) { $sess = $sessions[$tab.id] }
+                if (-not $sess) {
+                    $ws = Cdp-Connect $tab.webSocketDebuggerUrl
                     Invoke-Cdp $ws 'Runtime.enable' @{} | Out-Null
-                    $cid = Find-VideoContext $ws
-                    if ($null -ne $cid -and [math]::Abs($script:Speed - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $script:Speed | Out-Null }
-                    if ($null -ne $cid) { Inject-LiveSync $ws $cid | Out-Null }
+                    $cid = $vt.cid
+                    $needVis = $false
+                    if ($script:VisibilityGuard) { $needVis = Test-NeedVisible $ws $cid }
+                    $sess = @{ ws = $ws; cid = $cid; needVisible = $needVis; targetId = $tab.id }
+                    $sessions[$tab.id] = $sess
+                    if ([math]::Abs($sp - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $sp | Out-Null }
+                    Inject-LiveSync $ws $cid | Out-Null
+                    if ($needVis) { Log ("[{0}] 检测到要求可见才计时的平台，防白刷守卫接管" -f $tab.title) }
                 }
+                $ws = $sess.ws
+                $cid = $sess.cid
+                $s = $null
+                try {
+                    $s = Eval-Js $ws $keepExpr $cid
+                    if (-not $s -or $s.no) {
+                        $cid = Find-VideoContext $ws
+                        if ($null -eq $cid) { throw 'context_lost' }
+                        $sess.cid = $cid
+                        if ([math]::Abs($sp - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $sp | Out-Null }
+                        Inject-LiveSync $ws $cid | Out-Null
+                        $s = Eval-Js $ws $keepExpr $cid
+                    }
+                    if ($s -and $s.u -and $s.u -notmatch '^about:') { $script:LastUrl = $s.u }
+
+                    # 防白刷守卫：页面被隐藏/最小化 → 恢复窗口可见
+                    if ($sess.needVisible -and $s -and $s.vis -eq 'hidden') {
+                        Show-VideoWindow $sess.targetId | Out-Null
+                    }
+                    # 倍速被平台重置 → 页面内定时器会顶回；这里补一道保险
+                    if ($s -and [math]::Abs([double]$s.rate - $sp) -gt 0.5) {
+                        if ([math]::Abs($sp - 1.0) -gt 0.01) { Inject-SpeedKeeper $ws $cid $sp | Out-Null }
+                    }
+                    Invoke-QuizTick $ws $cid
+                    $progress += [pscustomobject]@{
+                        title = $tab.title; t = $s.t; d = $s.d; paused = $s.p
+                        rate = $s.rate; vis = $s.vis; needVis = $sess.needVisible
+                    }
+                } catch {
+                    # 单个视频页异常：丢弃该会话，下轮重建，不影响其他视频
+                    try { $sess.ws.Dispose() } catch {}
+                    $sessions.Remove($tab.id)
+                }
+            }
+
+            # 3) 写进度文件（菜单窗口实时读取显示）
+            try {
+                New-Item -ItemType Directory -Path (Split-Path $script:ProgressFile) -Force | Out-Null
+                $payload = [pscustomobject]@{
+                    time = (Get-Date -Format 'HH:mm:ss')
+                    speed = $sp
+                    count = $progress.Count
+                    videos = @($progress)
+                }
+                $payload | ConvertTo-Json -Depth 6 -Compress | Set-Content -Path $script:ProgressFile -Encoding UTF8
             } catch {}
+
+            # 4) 定期打印摘要（多视频时每轮打印，便于日志查看）
+            if ($progress.Count -gt 0 -and ($ticks % 3 -eq 0 -or $progress.Count -gt 1)) {
+                foreach ($v in $progress) {
+                    $pct = if ($v.d -gt 0) { [math]::Round(100*$v.t/$v.d,1) } else { 0 }
+                    $flag = if ($v.paused) { "暂停" } elseif ($v.vis -eq 'hidden' -and $v.needVis) { "隐藏(守卫中)" } else { "播放中" }
+                    Log ("[{0}] {1}/{2}秒 ({3}%) {4} {5}x" -f $v.title, $v.t, $v.d, $pct, $flag, $v.rate)
+                }
+            }
+        } catch {
+            # 整体异常（浏览器断开等）：清理会话，浏览器没了就重启
+            try { foreach ($k in @($sessions.Keys)) { $sessions[$k].ws.Dispose() } } catch {}
+            $sessions = @{}
+            $script:CdpEvents = @()
+            if (-not (Wait-Cdp 1)) {
+                Log "浏览器已关闭，自动重启并回到视频页..."
+                Start-Browser $script:LastUrl | Out-Null
+                Start-Sleep -Seconds 6
+            }
+        }
+    }
+}
+
+# ---------- v1.4 章节自动接力（超星直播回放课专用）----------
+# 原理：平台 live 模块文本里有"当前观看进度为 X%"。轮询该值，达到阈值
+# （默认 90%）后：点「下一节」→ 进新章节 → 点「可回放」→ 新窗口打开回放 →
+# 设倍速静音 → 继续监控下一节。核心逻辑全在 PowerShell，不依赖 Node/临时脚本。
+
+# 读取所有宿主页上 live 模块的平台观看进度，返回 @({title,pct,watched,url})
+function Get-ChapterProgress {
+    $result = @()
+    $tabs = Get-Json '/json/list'
+    if (-not $tabs) { return @($result) }
+    foreach ($t in @($tabs | Where-Object { $_.type -eq 'page' -and $_.url -match '^https?://' })) {
+        try {
+            $ws = Cdp-Connect $t.webSocketDebuggerUrl
+            Invoke-Cdp $ws 'Runtime.enable' @{} | Out-Null
+            Start-Sleep -Milliseconds 300
+            foreach ($cid in (Get-ContextIds $ws)) {
+                $u = Eval-Js $ws 'location.href' $cid
+                if (-not $u -or $u -notmatch 'modules/live') { continue }
+                $txt = Eval-Js $ws '((document.body&&document.body.innerText)||"").replace(/\s+/g," ")' $cid
+                if (-not $txt) { continue }
+                $pct = 0; $watched = 0
+                $m = [regex]::Match($txt, '当前观看进度为([\d.]+)%')
+                if ($m.Success) { $pct = [double]$m.Groups[1].Value }
+                $w = [regex]::Match($txt, '你已观看([\d.]+)分钟')
+                if ($w.Success) { $watched = [double]$w.Groups[1].Value }
+                $title = ''
+                $tm = [regex]::Match($txt, '^(.{5,40}?)\s*预告时间')
+                if ($tm.Success) { $title = $tm.Groups[1].Value.Trim() }
+                $result += [pscustomobject]@{ title = $title; pct = $pct; watched = $watched; url = $u; tabId = $t.id }
+                break
+            }
+            $ws.Dispose()
+        } catch { }
+    }
+    return @($result)
+}
+
+# 在宿主页点「下一节」；成功返回 $true
+function Invoke-NextChapter {
+    $tabs = Get-Json '/json/list'
+    $host = $tabs | Where-Object { $_.type -eq 'page' -and $_.url -match 'studentstudy' -and $_.title -notmatch '温馨提示' } | Select-Object -First 1
+    if (-not $host) { return $false }
+    $ws = Cdp-Connect $host.webSocketDebuggerUrl
+    Invoke-Cdp $ws 'Runtime.enable' @{} | Out-Null
+    $expr = "(()=>{const b=[...document.querySelectorAll('a,button')].find(e=>(e.innerText||'').trim()==='下一节');if(!b)return false;b.click();return true;})()"
+    $r = Eval-Js $ws $expr
+    $ws.Dispose()
+    return ([bool]$r)
+}
+
+# 在当前宿主页点「可回放」，等待新回放标签出现并返回其 URL
+function Invoke-Replay {
+    Start-Sleep -Seconds 6
+    $tabs = Get-Json '/json/list'
+    $host = $tabs | Where-Object { $_.type -eq 'page' -and $_.url -match 'studentstudy' -and $_.title -notmatch '温馨提示' } | Select-Object -First 1
+    if (-not $host) { return $null }
+    $ws = Cdp-Connect $host.webSocketDebuggerUrl
+    Invoke-Cdp $ws 'Runtime.enable' @{} | Out-Null
+    $clicked = $false
+    foreach ($cid in (Get-ContextIds $ws)) {
+        $u = Eval-Js $ws 'location.href' $cid
+        if (-not $u -or $u -notmatch 'modules/live') { continue }
+        $r = Eval-Js $ws "(()=>{const b=document.querySelector('.liveBtn.live_blue');if(!b)return false;b.click();return true;})()" $cid
+        if ($r) { $clicked = $true; break }
+    }
+    $ws.Dispose()
+    if (-not $clicked) { return $null }
+    # 等新回放标签出现
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Seconds 2
+        $tabs2 = Get-Json '/json/list'
+        $zb = $tabs2 | Where-Object { $_.type -eq 'page' -and $_.url -match 'zhibo\.chaoxing\.com' } | Sort-Object { $_.id } -Descending | Select-Object -First 1
+        if ($zb) { return $zb.url }
+    }
+    return $null
+}
+
+# 用独立窗口打开回放 URL（关键：各回放分属不同窗口才能同时 visible 被计时）
+function Open-ReplayWindow([string]$replayUrl, [string]$closeOldTabId) {
+    if (-not $replayUrl) { return $false }
+    try {
+        $ver = Get-Json '/json/version'
+        $bws = Cdp-Connect $ver.webSocketDebuggerUrl
+        $r = Invoke-Cdp $bws 'Target.createTarget' @{ url = $replayUrl; newWindow = $true }
+        $bws.Dispose()
+        Start-Sleep -Seconds 3
+        if ($closeOldTabId) {
+            try { Invoke-WebRequest -Uri ("http://127.0.0.1:{0}/json/close/{1}" -f $Port, $closeOldTabId) -UseBasicParsing -TimeoutSec 3 | Out-Null } catch {}
+        }
+        # 设倍速静音（新窗口的 video）
+        Start-Sleep -Seconds 4
+        $tabs = Get-Json '/json/list'
+        foreach ($t in @($tabs | Where-Object { $_.type -eq 'page' -and $_.url -match 'zhibo\.chaoxing\.com' })) {
+            try {
+                $ws = Cdp-Connect $t.webSocketDebuggerUrl
+                Invoke-Cdp $ws 'Runtime.enable' @{} | Out-Null
+                foreach ($cid in (Get-ContextIds $ws)) {
+                    $spStr = [string]$script:Speed
+                    $mstr = if ($script:MUTE) { 'true' } else { 'false' }
+                    $expr = "(()=>{const v=document.querySelector('video');if(!v)return false;v.playbackRate=$spStr;v.muted=$mstr;if(v.paused)v.play();return true;})()"
+                    if (Eval-Js $ws $expr $cid) { break }
+                }
+                $ws.Dispose()
+            } catch {}
+        }
+        return $true
+    } catch { return $false }
+}
+
+# 章节接力主循环（前台运行，供 -Action chain 或菜单调用）
+function Run-ChapterChain {
+    if (-not (Wait-Cdp)) { Fail "浏览器未运行"; return }
+    Log ("章节接力启动：平台观看进度达 {0}% 自动进入下一节，每 {1} 秒检查一次" -f $ChainThreshold, $ChainPollSec)
+    Log "说明：本功能针对超星直播回放课；其他平台会提示不支持。"
+    $lastChain = Get-Date
+    while ($true) {
+        Start-Sleep -Seconds $ChainPollSec
+        $prog = @(Get-ChapterProgress)
+        if ($prog.Count -eq 0) {
+            Log "未检测到直播回放的观看进度（本平台可能不支持章节接力，或尚未进入直播课）"
+            continue
+        }
+        foreach ($p in $prog) {
+            if ($p.pct -ge $ChainThreshold) {
+                Log ("[{0}] 观看进度 {1}% 已达标，进入下一节..." -f $p.title, $p.pct)
+                if (Invoke-NextChapter) {
+                    $url = Invoke-Replay
+                    if ($url) {
+                        Open-ReplayWindow $url $null | Out-Null
+                        Log ("已打开下一节回放（独立窗口，2x 静音）")
+                    } else {
+                        Log "下一节可能暂无回放或未开播，已停止接力"
+                    }
+                } else {
+                    Log "未找到「下一节」按钮，已到最后一节或页面结构变化"
+                }
+                continue
+            }
+            Log ("[{0}] 平台观看进度 {1}%（已看 {2} 分钟）" -f $p.title, $p.pct, $p.watched)
         }
     }
 }
@@ -713,6 +1006,33 @@ function Show-Status {
     }
 }
 
+# ---------- v1.4 黑窗口实时进度（读保活作业写的 progress.json）----------
+function Show-LiveProgress {
+    try {
+        if (-not (Test-Path $script:ProgressFile)) {
+            Write-Host "  实时进度：等待保活作业启动（先按 1 播放视频）" -ForegroundColor DarkGray
+            return
+        }
+        $d = Get-Content $script:ProgressFile -Encoding UTF8 -Raw | ConvertFrom-Json
+        if (-not $d -or $d.count -eq 0) {
+            Write-Host "  实时进度：暂无正在播放的视频" -ForegroundColor DarkGray
+            return
+        }
+        Write-Host ("  ── 实时进度（{0}，{1} 个视频，{2}x）──" -f $d.time, $d.count, $d.speed) -ForegroundColor Green
+        $i = 0
+        foreach ($v in @($d.videos)) {
+            $i++
+            $pct = if ($v.d -gt 0) { [math]::Round(100*$v.t/$v.d,1) } else { 0 }
+            $state = if ($v.paused) { "暂停" } elseif ($v.vis -eq 'hidden' -and $v.needVis) { "后台(守卫中)" } else { "播放中" }
+            $name = $v.title
+            if ($name.Length -gt 22) { $name = $name.Substring(0,22) }
+            Write-Host ("   {0}. {1,-22} {2,5}/{3}s ({4,5}%) {5}" -f $i, $name, $v.t, $v.d, $pct, $state)
+        }
+    } catch {
+        Write-Host "  实时进度：读取中..." -ForegroundColor DarkGray
+    }
+}
+
 # ---------- 恢复窗口 ----------
 function Raise-Window {
     $p = Get-VideoTab
@@ -768,16 +1088,20 @@ function Show-Menu {
     while ($true) {
         Write-Host ""
         Write-Host "==============================================" -ForegroundColor Cyan
-        Write-Host "       网课视频后台播放助手  v1.3" -ForegroundColor Cyan
-        Write-Host ("       当前倍速：" + $script:Speed + "x") -ForegroundColor Cyan
+        Write-Host "       网课视频后台播放助手  v1.4" -ForegroundColor Cyan
+        Write-Host ("       当前倍速：" + $script:Speed + "x   防白刷守卫：" + $(if ($script:VisibilityGuard) { "开" } else { "关" }) + "   多视频并发：" + $(if ($script:MultiVideo) { "开" } else { "关" })) -ForegroundColor Cyan
         Write-Host "==============================================" -ForegroundColor Cyan
+        Show-LiveProgress
+        Write-Host ""
         Write-Host "  1. 播放视频（在弹出的浏览器里登录并打开视频页，回车即可）"
-        Write-Host "  2. 查看当前播放状态"
+        Write-Host "  2. 查看当前播放状态（详细）"
         Write-Host "  3. 设置倍速（如 2 / 4 / 8 / 16）"
         Write-Host "  4. 恢复窗口到前台（登录 / 手动查看）"
         Write-Host "  5. 停止后台播放"
         Write-Host "  6. 完成度同步（补齐观看覆盖率；目前仅适配雨课堂系平台，其他平台自动跳过）"
         Write-Host ("  7. 无头模式：" + $(if (Get-Headless) { "开（浏览器隐形，选7关闭）" } else { "关（选7开启，开启后浏览器完全不显示）" }))
+        Write-Host "  8. 章节自动接力（超星直播课：本節到 90% 自动进下一节）"
+        Write-Host ("  9. 防白刷守卫：" + $(if ($script:VisibilityGuard) { "开（切9关闭）" } else { "关（切9开启）— 平台要求可见才计时时用" }))
         Write-Host "  0. 退出"
         Write-Host "----------------------------------------------"
         $c = Read-Host "  请选择"
@@ -818,6 +1142,18 @@ function Show-Menu {
                     Write-Host "  若播放不了/找不到播放器，选 7 关闭本模式。" -ForegroundColor Yellow
                 }
             }
+            '8' {
+                Write-Host "  章节自动接力：本節平台观看进度达 $ChainThreshold% 后自动进入下一节。" -ForegroundColor Yellow
+                Write-Host "  按 Ctrl+C 可随时停止接力。正在运行..." -ForegroundColor Yellow
+                Run-ChapterChain
+            }
+            '9' {
+                $script:VisibilityGuard = -not $script:VisibilityGuard
+                Write-Host ("  防白刷守卫已" + $(if ($script:VisibilityGuard) { "开启：要求可见才计时的平台会保持窗口可见" } else { "关闭：所有平台均按原逻辑最小化后台挂播" })) -ForegroundColor Green
+                if ($script:VisibilityGuard) {
+                    Write-Host "  提示：当前已开着守卫的保活作业需重启（选 5 停止后重新按 1）才会对新会话生效。" -ForegroundColor Yellow
+                }
+            }
             '0' { return }
             default { Write-Host "  无效选择" -ForegroundColor Yellow }
         }
@@ -833,6 +1169,7 @@ switch ($Action) {
     'stop'   { Stop-All }
     'speed'  { Apply-Speed $Speed $true }
     'watch'  { Run-WatchLoop }
+    'chain'  { Run-ChapterChain }
     'complete' { Sync-Completion }
     ''       { Show-Menu }
     default  { Fail ("未知动作：" + $Action) }
